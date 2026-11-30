@@ -74,11 +74,16 @@ Grant for how long?"
   tg_send_keyboard "$OWNER_CHAT_ID" "$text" "$kb"
 }
 
+# Cards the owner must see are marked sent only once Telegram accepted them; a
+# failed send is retried on later passes, up to CARD_MAX_TRIES (then dropped, so a
+# permanently bad card can't stall the loop).
+CARD_MAX_TRIES="${CARD_MAX_TRIES:-20}"
+
 # ---- spool_watcher: heartbeat + approvals + requests + notifications --------
 spool_watcher() {
   approval_ensure_spool
   mkdir -p "$REQUEST_REQ" "$REQUEST_RES" 2>/dev/null || true
-  declare -A notified=() rnotified=()
+  declare -A notified=() rnotified=() tries=()
   while true; do
     approval_touch_hb
     # Advertise as a request-handler ONLY when admin mode is on (otherwise the bot
@@ -96,8 +101,12 @@ spool_watcher() {
       local kb
       kb="$(jq -nc --arg a "a:$id:1" --arg d "a:$id:0" \
             '[[{text:"✅ Allow",callback_data:$a},{text:"❌ Deny",callback_data:$d}]]')"
-      tg_send_keyboard "$OWNER_CHAT_ID" "🛑 Approval needed ($user): $cmd (auto-deny in ${APPROVAL_TIMEOUT_S}s)" "$kb"
-      notified[$id]=1
+      if tg_send_keyboard "$OWNER_CHAT_ID" "🛑 Approval needed ($user): $cmd (auto-deny in ${APPROVAL_TIMEOUT_S}s)" "$kb" \
+         || (( ${tries[a:$id]:=0} + 1 >= CARD_MAX_TRIES )); then
+        notified[$id]=1
+      else
+        tries[a:$id]=$(( ${tries[a:$id]:-0} + 1 )); blog "approval card $id not sent, will retry"
+      fi
     done < <(approval_pending)
     # Pending ACCESS requests -> a card with duration buttons (once each). The
     # agent is taken from the req FILE OWNER, not the (spoofable) json field.
@@ -119,8 +128,12 @@ spool_watcher() {
          || ! profile_is_requestable "$rprofile" || approval_is_frozen "$ragent"; then
         rnotified[$rid]=1; continue
       fi
-      _bot_request_card "$rid" "$ragent" "$rprofile" "$rreason"
-      rnotified[$rid]=1
+      if _bot_request_card "$rid" "$ragent" "$rprofile" "$rreason" \
+         || (( ${tries[r:$rid]:=0} + 1 >= CARD_MAX_TRIES )); then
+        rnotified[$rid]=1
+      else
+        tries[r:$rid]=$(( ${tries[r:$rid]:-0} + 1 )); blog "request card $rid not sent, will retry"
+      fi
     done
     # Notifications.
     local f

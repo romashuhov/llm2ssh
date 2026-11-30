@@ -106,15 +106,23 @@ _tg_send_one() {
   fi
 }
 
-# tg_send_keyboard CHAT_ID TEXT KEYBOARD_JSON — inline keyboard (approvals).
+# tg_send_keyboard CHAT_ID TEXT KEYBOARD_JSON — inline keyboard (approvals, access
+# requests). Returns 0 only if Telegram accepted the message: a network blip or a
+# 429 must not silently swallow a card the owner has to act on, so the send is
+# retried (429 honors retry_after) and the caller can try again later on failure.
 tg_send_keyboard() {
-  local chat="$1" text="$2" kb="$3"
-  _tg_rate_limit
-  tg_call sendMessage \
-    --data-urlencode "chat_id=$chat" \
-    --data-urlencode "text=$text" \
-    --data-urlencode "reply_markup=$(jq -nc --argjson k "$kb" '{inline_keyboard:$k}')" \
-    >/dev/null
+  local chat="$1" text="$2" kb="$3" resp retry try
+  for try in 1 2 3; do
+    _tg_rate_limit
+    resp="$(tg_call sendMessage \
+      --data-urlencode "chat_id=$chat" \
+      --data-urlencode "text=$text" \
+      --data-urlencode "reply_markup=$(jq -nc --argjson k "$kb" '{inline_keyboard:$k}')")" || true
+    [[ "$(jq -r '.ok // false' <<<"$resp" 2>/dev/null)" == "true" ]] && return 0
+    retry="$(jq -r '.parameters.retry_after // empty' <<<"$resp" 2>/dev/null)"
+    sleep "${retry:-$((try * 2))}"
+  done
+  return 1
 }
 
 tg_edit_message() {
